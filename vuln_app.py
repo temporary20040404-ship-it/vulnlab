@@ -102,12 +102,18 @@ pre{background:#0d1117;padding:15px;border-radius:6px;border:1px solid #30363d;o
 
 def query_db(sql, one=False):
     sql = sql.replace('/**/', ' ').replace('&&', ' AND ').replace('||', ' OR ')
-    # Handle # comment (SQLite uses --, simulate # as comment)
+    # Handle # and -- comments
     if '#' in sql:
         sql = sql[:sql.index('#')]
+    # Handle -- comment (with or without space after)
+    dd_idx = sql.find('--')
+    while dd_idx >= 0:
+        sql = sql[:dd_idx]
+        break
     statements = [s.strip() for s in sql.split(';') if s.strip()]
     if len(statements) > 1:
-        rows = None
+        all_rows = []
+        last_error = None
         for stmt in statements:
             conn = sqlite3.connect(DB_PATH)
             conn.row_factory = sqlite3.Row
@@ -115,15 +121,28 @@ def query_db(sql, one=False):
             try:
                 c.execute(stmt)
                 if stmt.upper().lstrip().startswith('SELECT'):
-                    rows = c.fetchall()
+                    all_rows.extend(c.fetchall())
             except Exception as e:
-                if rows is None:
-                    rows = str(e)
+                last_error = str(e)
             conn.commit()
             conn.close()
-        if one and rows and isinstance(rows, list):
-            rows = rows[0] if rows else None
-        return rows
+        if all_rows:
+            return all_rows
+        elif last_error:
+            return last_error
+        else:
+            return []
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    c = conn.cursor()
+    try:
+        c.execute(sql)
+        rows = c.fetchall() if not one else c.fetchone()
+    except Exception as e:
+        rows = str(e)
+    conn.commit()
+    conn.close()
+    return rows
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
     c = conn.cursor()
@@ -234,9 +253,9 @@ class Handler(BaseHTTPRequestHandler):
 <div class="level"><b>M:</b> admin' ORDER BY 1--</div>
 <div class="level"><b>N:</b> admin' GROUP BY id HAVING 1=1--</div>
 <div class="level"><b>O:</b> INSERT: /register → admin','hacked','admin','x','y')--</div>
-<div class="level"><b>P:</b> UPDATE: /changepw → x', role='admin' WHERE id=1--</div>
-<div class="level"><b>Q:</b> admin' AND 1=CAST((SELECT password FROM users LIMIT 1) AS INT)--</div>
-<div class="level"><b>R:</b> Second-order: Register admin'-- at /register then login</div>
+<div class="level"><b>P:</b> UPDATE: /changepw → x' OR 1=1-- (updates ALL users!)</div>
+<div class="level"><b>Q:</b> Error: admin' AND 1=CAST((SELECT password FROM users LIMIT 1) AS INT)-- (note: space after --)</div>
+<div class="level"><b>R:</b> Second-order: Use O to register admin user, then login with those creds</div>
 <div class="level"><b>S:</b> Time blind: admin' AND (SELECT randomblob(500000000))--</div>
 <div class="level"><b>T:</b> Bool extract: admin' AND SUBSTRING(password,1,1)='a'--</div>
 <div class="level"><b>U:</b> Comment var: admin'/**/OR/**/1=1-- (SQL comment)</div>
@@ -250,7 +269,7 @@ class Handler(BaseHTTPRequestHandler):
 <div class="level"><b>CC:</b> Multi stacked: admin';SELECT 1;SELECT 2--</div>
 <div class="level"><b>DD:</b> Multi-line: admin'%0aOR%0a1=1--</div>
 <div class="level"><b>EE:</b> Width bypass: admin'/**/ /**/OR/**/ /**/1=1--</div>
-<div class="level"><b>FF:</b> LPAD: admin' AND LPAD('a',1,'a')='a'--</div>
+<div class="level"><b>FF:</b> Function: admin' AND LENGTH('a')=1--</div>
 <div class="level"><b>GG:</b> WHERE rewrite: 1' AND 1=1 OR username='admin'--</div>
 </div></body></html>""")
             return
@@ -267,8 +286,8 @@ class Handler(BaseHTTPRequestHandler):
 <div><button type="submit">Register</button></div></form>
 <div class="card"><h3>SQLi Types:</h3>
 <div class="level"><b>O - INSERT inject:</b> admin','hacked','admin','x','y')--</div>
-<div class="level"><b>P - UPDATE inject:</b> (use /changepw instead)</div>
-<div class="level"><b>R - Second-order:</b> Register admin'-- then login</div></div></body></html>""")
+<div class="level"><b>P - UPDATE inject:</b> Use /changepw → x' OR 1=1--</div>
+<div class="level"><b>R - Second-order:</b> Register with O (INSERT inject) to create admin, then login with those creds</div></div></body></html>""")
             return
 
         if path == "/changepw":
@@ -280,7 +299,7 @@ class Handler(BaseHTTPRequestHandler):
 <div><label>New Password:</label><br><input type="text" name="new_password" style="width:300px"></div>
 <div><button type="submit">Change</button></div></form>
 <div class="card"><h3>SQLi Type:</h3>
-<div class="level"><b>P - UPDATE inject:</b> x', role='admin' WHERE id=1--</div></div></body></html>""")
+<div class="level"><b>P - UPDATE inject:</b> x' OR 1=1-- (updates ALL users!)</div></div></body></html>""")
             return
 
         # =================================================================
@@ -1380,7 +1399,12 @@ Body: {body}</pre></div>
                 color = "#ff6b6b"
             elif rows and isinstance(rows, list):
                 if ';' in sql:
-                    rows_html = ''.join(f"<div class='level'>ID:{r['id']} User:{r['username']} Role:{r['role']} Secret:{r['secret']} Email:{r['email']}</div>" for r in rows)
+                    rows_html = ''
+                    for r in rows:
+                        try:
+                            rows_html += f"<div class='level'>ID:{r['id']} User:{r['username']} Role:{r['role']} Secret:{r['secret']} Email:{r['email']}</div>"
+                        except (KeyError, IndexError, TypeError):
+                            rows_html += f"<div class='level'>Row: {dict(r) if hasattr(r, 'keys') else list(r) if hasattr(r, '__iter__') else r}</div>"
                     result_display = f"Stacked query returned {len(rows)} rows:<br>{rows_html}"
                     color = "#ffd93d"
                 else:
@@ -1593,23 +1617,37 @@ Body: {body}</pre></div>
         if path == "/graphql_api":
             try:
                 data = json.loads(body)
-                query = data.get("query", "")
             except:
-                query = body
-            result = ""
-            if "__schema" in query:
-                result = json.dumps({"data":{"__schema":{"types":[{"name":"User"},{"name":"Product"},{"name":"Query"},{"name":"Mutation"}]}}})
-            elif "users" in query.lower():
-                rows = query_db("SELECT * FROM users")
-                result = json.dumps({"data":{"users":[dict(r) for r in rows]}})
-            elif "user(" in query.lower():
-                m = re.search(r'id:\s*"?(\w+)"?', query)
-                if m:
-                    uid = m.group(1)
-                    rows = query_db(f"SELECT * FROM users WHERE id='{uid}'")
-                    result = json.dumps({"data":{"user":[dict(r) for r in rows] if isinstance(rows, list) else []}})
+                data = body
+            # Handle batch queries (array of queries)
+            if isinstance(data, list):
+                results = []
+                for item in data:
+                    q = item.get("query", "") if isinstance(item, dict) else str(item)
+                    if "__schema" in q:
+                        results.append({"data":{"__schema":{"types":[{"name":"User"},{"name":"Product"}]}}})
+                    elif "users" in q.lower():
+                        rows = query_db("SELECT * FROM users")
+                        results.append({"data":{"users":[dict(r) for r in rows]}})
+                    else:
+                        results.append({"data":{"query":q}})
+                result = json.dumps(results)
             else:
-                result = json.dumps({"data":{"message":"GraphQL query received","query":query}})
+                query = data.get("query", "") if isinstance(data, dict) else str(data)
+                result = ""
+                if "__schema" in query:
+                    result = json.dumps({"data":{"__schema":{"types":[{"name":"User"},{"name":"Product"},{"name":"Query"},{"name":"Mutation"}]}}})
+                elif "users" in query.lower():
+                    rows = query_db("SELECT * FROM users")
+                    result = json.dumps({"data":{"users":[dict(r) for r in rows]}})
+                elif "user(" in query.lower():
+                    m = re.search(r'id:\s*"?(\w+)"?', query)
+                    if m:
+                        uid = m.group(1)
+                        rows = query_db(f"SELECT * FROM users WHERE id='{uid}'")
+                        result = json.dumps({"data":{"user":[dict(r) for r in rows] if isinstance(rows, list) else []}})
+                else:
+                    result = json.dumps({"data":{"message":"GraphQL query received","query":query}})
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.end_headers()
@@ -1657,6 +1695,19 @@ Body: {body}</pre></div>
 <h1>29. Deserialization</h1><div class="nav"><a href="/">Back</a></div>
 <div class="card"><h3>Result:</h3><pre>{result}</pre></div>
 <p><a href="/deser">Try again</a></p></body></html>""")
+            return
+
+        # ========== 20. BOLA Mass Assign ==========
+        if path == "/api/update_profile":
+            try:
+                data = json.loads(body)
+                user = data.get("user", "guest")
+                role = data.get("role", "user")
+                uid = data.get("user_id", 2)
+                query_db(f"UPDATE users SET role='{role}' WHERE id={uid}")
+                self.json_resp(200, {"status": "updated", "user": user, "role": role, "msg": "Mass assign worked! Role changed to " + role})
+            except Exception as e:
+                self.json_resp(400, {"error": str(e)})
             return
 
         self.resp(404, "<h1>404</h1>")
